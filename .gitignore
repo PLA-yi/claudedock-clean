@@ -1,0 +1,62 @@
+# Compiled binaries
+bin/
+/control-plane
+/claudedock
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Go build cache
+/vendor/
+
+# Node
+node_modules/
+web/admin/dist/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
+
+# Claude CLI cache
+.claude.json
+.claude/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment / Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets/
+
+# Logs
+*.log
+
+# Dev data
+.data/
+
+# Planning runtime outputs
+.planning/phases/*/benchmarks/
+
+# uat-bypass fixture 输出（含 admin JWT，禁止提交）
+.uat-fixture.env
+
+host-agent
+web/admin/.tanstack/
+
+docs/.vitepress/.tempcoverage.out
+docs/.vitepress/.temp/
+.cachecmd/control-plane/dist/

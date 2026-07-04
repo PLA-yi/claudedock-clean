@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+
+log() { printf "[deploy] %s\n" "$*"; }
+err() { printf "[deploy] ERROR: %s\n" "$*" >&2; }
+die() { err "$@"; exit 1; }
+
+if [[ $EUID -ne 0 ]]; then
+  die "此脚本必须以 root 权限运行 (sudo bash $0)"
+fi
+
+if [[ ! -f "$REPO_ROOT/go.mod" ]]; then
+  die "请在仓库根目录执行此脚本"
+fi
+
+cd "$REPO_ROOT"
+
+# ── 1. 依赖检查 ──────────────────────────────────────────────
+log "检查宿主机依赖..."
+bash deploy/scripts/host-preflight.sh
+log "依赖检查通过"
+
+for cmd in go; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    die "缺少必需命令: $cmd — 请参考 docs/deployment-guide.md 安装"
+  fi
+done
+
+# ── 2. 系统用户和目录 ────────────────────────────────────────
+log "创建系统用户和目录..."
+if ! id claudedock >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin claudedock
+  usermod -aG docker claudedock
+  log "创建系统用户 claudedock"
+else
+  log "系统用户 claudedock 已存在"
+fi
+
+mkdir -p /var/lib/claudedock /run/claudedock /etc/claudedock /opt/claudedock/bin
+chown claudedock:claudedock /var/lib/claudedock /run/claudedock /etc/claudedock
+
+# ── 3. 环境变量配置 ──────────────────────────────────────────
+ENV_FILE="/etc/claudedock/env"
+if [[ ! -f "$ENV_FILE" ]]; then
+  log "生成环境变量配置文件..."
+
+  if [[ -z "${DATABASE_URL:-}" ]]; then
+    read -rp "数据库路径 (DATABASE_URL, 默认 file:/data/claudedock.db): " DATABASE_URL
+  fi
+
+  if [[ -z "${ADMIN_PASSWORD:-}" ]]; then
+    read -rp "管理员密码 (ADMIN_PASSWORD): " ADMIN_PASSWORD
+  fi
+
+  JWT_SECRET="${ADMIN_JWT_SECRET:-$(head -c 48 /dev/urandom | base64 | tr -d '=+/' | head -c 48)}"
+
+  cat > "$ENV_FILE" <<EOF
+DATABASE_URL=${DATABASE_URL}
+CONTROL_PLANE_ADDR=${CONTROL_PLANE_ADDR:-:8080}
+ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
+ADMIN_PASSWORD=${ADMIN_PASSWORD}
+ADMIN_JWT_SECRET=${JWT_SECRET}
+EOF
+
+  chmod 600 "$ENV_FILE"
+  chown claudedock:claudedock "$ENV_FILE"
+  log "环境变量写入 $ENV_FILE"
+  log "ADMIN_JWT_SECRET 已自动生成，请妥善保管"
+else
+  log "环境变量文件已存在: $ENV_FILE"
+fi
+
+# shellcheck source=/dev/null
+source "$ENV_FILE"
+
+# ── 4. 数据库初始化 ──────────────────────────────────────────
+log "检查数据库连接..."
+fi
+log "数据库连接正常"
+
+# ── 5. 构建二进制 ────────────────────────────────────────────
+log "构建控制面..."
+go build -o /opt/claudedock/bin/control-plane ./cmd/control-plane
+log "控制面构建完成"
+
+log "构建 host-agent..."
+go build -o /opt/claudedock/bin/host-agent ./cmd/host-agent
+log "host-agent 构建完成"
+
+# ── 6. 构建受管镜像 ──────────────────────────────────────────
+log "构建受管用户镜像..."
+bash deploy/docker/managed-user/build-managed-image.sh
+log "受管用户镜像构建完成"
+
+# ── 7. 安装 systemd 服务 ─────────────────────────────────────
+log "安装 systemd 服务..."
+cp deploy/systemd/claudedock-control-plane.service /etc/systemd/system/
+cp deploy/systemd/claudedock-host-agent.service /etc/systemd/system/
+
+mkdir -p /etc/systemd/system/claudedock-control-plane.service.d
+cat > /etc/systemd/system/claudedock-control-plane.service.d/env.conf <<'UNIT'
+[Service]
+EnvironmentFile=/etc/claudedock/env
+UNIT
+
+mkdir -p /etc/systemd/system/claudedock-host-agent.service.d
+cat > /etc/systemd/system/claudedock-host-agent.service.d/env.conf <<'UNIT'
+[Service]
+EnvironmentFile=/etc/claudedock/env
+UNIT
+
+# ── 8. 部署项目文件 ──────────────────────────────────────────
+log "同步项目文件到 /opt/claudedock/..."
+rsync -a --exclude='.git' --exclude='node_modules' --exclude='.planning' \
+  "$REPO_ROOT/" /opt/claudedock/ 2>/dev/null || \
+  cp -r "$REPO_ROOT"/{deploy,internal,cmd,docs} /opt/claudedock/ 2>/dev/null || true
+
+# ── 9. 启动服务 ──────────────────────────────────────────────
+log "启动服务..."
+systemctl daemon-reload
+systemctl enable --now claudedock-control-plane
+systemctl enable --now claudedock-host-agent
+
+# ── 10. 健康检查 ─────────────────────────────────────────────
+log "等待控制面就绪..."
+HEALTHZ_URL="http://127.0.0.1${CONTROL_PLANE_ADDR:-:8080}/healthz"
+for i in $(seq 1 15); do
+  if curl -sf "$HEALTHZ_URL" >/dev/null 2>&1; then
+    log "控制面健康检查通过"
+    break
+  fi
+  if [[ $i -eq 15 ]]; then
+    die "控制面健康检查超时 (15s)，请检查: journalctl -u claudedock-control-plane --no-pager -n 30"
+  fi
+  sleep 1
+done
+
+log "检查 host-agent 状态..."
+if systemctl is-active --quiet claudedock-host-agent; then
+  log "host-agent 运行正常"
+else
+  err "host-agent 未正常启动，请检查: journalctl -u claudedock-host-agent --no-pager -n 30"
+fi
+
+# ── 完成 ─────────────────────────────────────────────────────
+log "========================================"
+log "部署完成！"
+log "  控制面: http://127.0.0.1${CONTROL_PLANE_ADDR:-:8080}"
+log "  健康检查: curl ${HEALTHZ_URL}"
+log "  管理后台: 使用 ADMIN_USERNAME / ADMIN_PASSWORD 登录"
+log "  Bootstrap: curl -sSL http://YOUR_HOST:${CONTROL_PLANE_ADDR:-8080}/v1/bootstrap/script | bash"
+log "========================================"
+log "后续步骤:"
+log "  1. 通过 Admin API 创建出口 IP（含代理配置）"
+log "  2. 创建用户并为其主机绑定出口 IP"
+log "  3. 测试 bootstrap 流程"
+log "  详见: docs/operations-manual.md"
